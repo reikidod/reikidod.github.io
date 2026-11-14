@@ -131,7 +131,9 @@ function firebaseErrorRu(code) {
     'auth/invalid-email': 'Некорректный email.',
     'auth/weak-password': 'Пароль слишком простой.',
     'auth/too-many-requests': 'Слишком много попыток.',
-    'auth/network-request-failed': 'Ошибка сети.'
+    'auth/network-request-failed': 'Ошибка сети.',
+    'auth/operation-not-allowed': 'Анонимный вход отключён в Firebase Authentication. Включите Anonymous.',
+    'auth/unauthorized-domain': 'Этот домен не разрешён в Firebase Authentication. Добавьте домен сайта в Authorized domains.'
   };
   return map[code] || 'Ошибка: ' + code;
 }
@@ -586,9 +588,20 @@ function pushMoveOnline(fr, fc, tr, tc) {
   }, false);
 }
 async function cancelOnlineGame() {
-  if (onlineGameRef) { onlineGameRef.off(); await onlineGameRef.remove(); onlineGameRef = null; }
-  if (onlineConnectionRef) { onlineConnectionRef.off(); onlineConnectionRef = null; }
-  isOnline = false; currentCode = null; clearActiveOnlineGame(); showScreen('lobby');
+  try {
+    if (onlineGameRef) {
+      onlineGameRef.off();
+      await onlineGameRef.remove();
+      onlineGameRef = null;
+    }
+    if (onlineConnectionRef) { onlineConnectionRef.off(); onlineConnectionRef = null; }
+    isOnline = false; currentCode = null; myColor = null;
+    clearActiveOnlineGame();
+    showScreen('lobby');
+  } catch (e) {
+    console.error('Could not cancel waiting room:', e);
+    showToast('Не удалось удалить комнату: ' + (e.code || e.message), 5000);
+  }
 }
 async function copyTextToClipboard(value) {
   try {
