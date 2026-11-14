@@ -205,7 +205,8 @@ function getInviteLink(code) {
 }
 let pendingInviteCode = normalizeRoomCode(new URLSearchParams(window.location.search).get('room') || '');
 if (!pendingInviteCode && window.location.hash.indexOf('#room=') === 0) {
-  pendingInviteCode = normalizeRoomCode(decodeURIComponent(window.location.hash.slice(6)));
+  try { pendingInviteCode = normalizeRoomCode(decodeURIComponent(window.location.hash.slice(6))); }
+  catch (e) { pendingInviteCode = ''; }
 }
 let inviteJoinStarted = false;
 
@@ -353,6 +354,13 @@ async function joinGame(codeOverride) {
   if (joinInProgress) return false;
   const code = normalizeRoomCode(codeOverride || document.getElementById('join-input').value);
   if (!code) { showToast('Введите код комнаты.', 3000); return false; }
+  if (pendingInviteCode && code !== pendingInviteCode) {
+    pendingInviteCode = '';
+    const cleanUrl = new URL(window.location.href);
+    cleanUrl.searchParams.delete('room');
+    if (cleanUrl.hash.indexOf('#room=') === 0) cleanUrl.hash = '';
+    if (window.history && window.history.replaceState) window.history.replaceState({}, '', cleanUrl.toString());
+  }
   if (!/^[A-Z0-9-]{4,40}$/.test(code)) {
     showToast('Проверьте код: допустимы только латинские буквы, цифры и дефис.', 4500);
     return false;
@@ -461,6 +469,7 @@ async function tryJoinInvite() {
     pendingInviteCode = '';
     const cleanUrl = new URL(window.location.href);
     cleanUrl.searchParams.delete('room');
+    if (cleanUrl.hash.indexOf('#room=') === 0) cleanUrl.hash = '';
     if (window.history && window.history.replaceState) window.history.replaceState({}, '', cleanUrl.toString());
     showToast('Вы подключились по приглашению.', 3000);
   } else {
