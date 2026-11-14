@@ -12,6 +12,18 @@ const firebaseConfig = {
 };
 
 let db = null, auth = null, firebaseReady = false, currentUser = null;
+let authStateResolve;
+const authStatePromise = new Promise(resolve => { authStateResolve = resolve; });
+let sessionFlowPromise = null;
+
+function syncFirebaseUser(user) {
+  currentUser = user ? {
+    uid: user.uid,
+    displayName: user.displayName || (user.isAnonymous ? 'Гость' : 'Игрок'),
+    email: user.email || null
+  } : null;
+  if (typeof updateUserHeader === 'function') updateUserHeader();
+}
 
 try {
   firebase.initializeApp(firebaseConfig);
@@ -19,16 +31,18 @@ try {
   auth = firebase.auth();
   firebaseReady = true;
   auth.onAuthStateChanged(user => {
-    if (user) {
-      currentUser = { uid: user.uid, displayName: user.displayName || 'Игрок', email: user.email };
-      onUserLoggedIn();
-    } else currentUser = null;
+    syncFirebaseUser(user);
+    authStateResolve(user || null);
+    if (user) onUserLoggedIn();
+  }, error => {
+    console.error('Firebase Auth state error:', error);
+    authStateResolve(null);
+    showToast('Не удалось проверить вход в Firebase: ' + error.message, 5000);
   });
 } catch (e) {
-  console.warn('Firebase не настроен');
-  setTimeout(() => {
-    showScreen('lobby');
-  }, 0);
+  console.error('Firebase initialization error:', e);
+  authStateResolve(null);
+  setTimeout(() => showScreen('auth'), 0);
 }
 
 function switchAuthTab(tab) {
@@ -64,25 +78,36 @@ async function doRegister() {
   } catch (e) { errEl.textContent = firebaseErrorRu(e.code); }
 }
 async function doGuest() {
-  if (auth && !auth.currentUser) {
-    try { await auth.signInAnonymously(); }
-    catch (e) { showToast('Не удалось войти как гость: ' + e.message, 4500); return; }
+  if (!firebaseReady || !auth) {
+    showToast('Firebase пока недоступен. Обновите страницу и попробуйте снова.', 5000);
+    return;
   }
-  if (auth && auth.currentUser) {
-    currentUser = { uid: auth.currentUser.uid, displayName: auth.currentUser.displayName || 'Гость', email: null };
-  } else currentUser = null;
-  showScreen('lobby'); updateUserHeader();
-  resumeLastOnlineGame();
+  try {
+    await authStatePromise;
+    let user = auth.currentUser;
+    if (!user) {
+      const credential = await auth.signInAnonymously();
+      user = credential.user;
+    }
+    syncFirebaseUser(user);
+    showScreen('lobby');
+    await handleAuthenticatedSession();
+  } catch (e) {
+    console.error('Anonymous sign-in failed:', e);
+    showToast('Не удалось войти как гость: ' + firebaseErrorRu(e.code) + ' [' + (e.code || 'unknown') + ']', 6000);
+  }
 }
 async function doLogout() {
-  if (auth) await auth.signOut();
-  currentUser = null; updateUserHeader(); showScreen('auth');
+  try { if (auth) await auth.signOut(); }
+  catch (e) { showToast('Не удалось выйти: ' + e.message, 4000); return; }
+  currentUser = null;
+  updateUserHeader();
+  showScreen('auth');
 }
 function onUserLoggedIn() {
   updateUserHeader();
   if (document.getElementById('auth').classList.contains('active')) showScreen('lobby');
-  resumeLastOnlineGame();
-  tryJoinInvite();
+  handleAuthenticatedSession();
 }
 function updateUserHeader() {
   const nameEl = document.getElementById('user-name-hdr');
@@ -142,98 +167,167 @@ let lastAppliedOnlineSeq = 0;
 let onlineConnectionRef = null;
 let onlineConnected = true;
 let isResumingOnlineGame = false;
+let joinInProgress = false;
+let memoryClientId = null;
+
 function getOnlineClientId() {
   const key = 'chessOnlineClientId';
-  let id = localStorage.getItem(key);
-  if (!id) {
-    const bytes = new Uint8Array(18);
-    if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(bytes);
-    else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
-    id = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
-    localStorage.setItem(key, id);
+  try {
+    let id = localStorage.getItem(key);
+    if (!id) {
+      const bytes = new Uint8Array(18);
+      if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(bytes);
+      else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+      id = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+      localStorage.setItem(key, id);
+    }
+    return id;
+  } catch (e) {
+    if (!memoryClientId) memoryClientId = 'temporary-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+    return memoryClientId;
   }
-  return id;
 }
 function genCode() {
-  // 96 бит случайности: длинный код практически исключает совпадения.
   const bytes = new Uint8Array(12);
   if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(bytes);
   else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
   return 'CHESS-' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
 }
+function normalizeRoomCode(value) {
+  return String(value || '').trim().replace(/\s+/g, '').toUpperCase();
+}
 function getInviteLink(code) {
-  const url = new URL(window.location.href);
-  url.search = '';
-  url.hash = '';
-  url.searchParams.set('room', code);
+  const url = new URL(window.location.origin + window.location.pathname);
+  url.searchParams.set('room', normalizeRoomCode(code));
   return url.toString();
 }
-let pendingInviteCode = (new URLSearchParams(window.location.search).get('room') || '').trim().toUpperCase();
+let pendingInviteCode = normalizeRoomCode(new URLSearchParams(window.location.search).get('room') || '');
+if (!pendingInviteCode && window.location.hash.indexOf('#room=') === 0) {
+  pendingInviteCode = normalizeRoomCode(decodeURIComponent(window.location.hash.slice(6)));
+}
 let inviteJoinStarted = false;
+
 function saveActiveOnlineGame(code, color) {
-  localStorage.setItem('chessActiveOnlineGame', JSON.stringify({ code, color, savedAt: Date.now() }));
+  try { localStorage.setItem('chessActiveOnlineGame', JSON.stringify({ code, color, savedAt: Date.now() })); }
+  catch (e) { console.warn('Could not persist active online game:', e); }
 }
 function clearActiveOnlineGame() {
-  localStorage.removeItem('chessActiveOnlineGame');
+  try { localStorage.removeItem('chessActiveOnlineGame'); } catch (e) {}
 }
-async function resumeLastOnlineGame() {
-  if (!firebaseReady || isOnline || isResumingOnlineGame) return;
-  isResumingOnlineGame = true;
-  let saved;
-  try { saved = JSON.parse(localStorage.getItem('chessActiveOnlineGame') || 'null'); }
-  catch (e) { clearActiveOnlineGame(); isResumingOnlineGame = false; return; }
-  if (!saved || !saved.code) { isResumingOnlineGame = false; return; }
-  try {
-    const ref = db.ref('games/' + saved.code);
-    const snap = await ref.get();
+async function ensureFirebaseUser() {
+  if (!firebaseReady || !auth) throw new Error('Firebase не инициализирован');
+  await authStatePromise;
+  let user = auth.currentUser;
+  if (!user) {
+    const credential = await auth.signInAnonymously();
+    user = credential.user;
+  }
+  if (!user || !user.uid) throw new Error('Firebase не выдал идентификатор пользователя');
+  syncFirebaseUser(user);
+  return user;
+}
+async function handleAuthenticatedSession() {
+  if (sessionFlowPromise) return sessionFlowPromise;
+  sessionFlowPromise = (async () => {
+    if (!auth || !auth.currentUser) return;
+    if (pendingInviteCode) {
+      await tryJoinInvite();
+      return;
+    }
+    await resumeLastOnlineGame();
+  })().catch(error => {
+    console.error('Authenticated session setup failed:', error);
+    showToast('Не удалось восстановить онлайн-сессию: ' + error.message, 5000);
+  }).finally(() => { sessionFlowPromise = null; });
+  return sessionFlowPromise;
+}
+function showRoomWaiting(ref, code) {
+  currentCode = code;
+  myColor = 'w';
+  isOnline = true;
+  onlineGameRef = ref;
+  saveActiveOnlineGame(code, 'w');
+  document.getElementById('wr-code').textContent = code;
+  const status = document.getElementById('wr-status');
+  if (status) status.textContent = '● Ожидаем подключения соперника…';
+  showScreen('waitroom');
+  ref.off('value');
+  ref.on('value', snap => {
     const data = snap.val();
-    const clientId = getOnlineClientId();
-    const uid = auth && auth.currentUser ? auth.currentUser.uid : null;
-    if (!data || !uid || (data.hostUid !== uid && data.guestUid !== uid)) {
+    if (!data) {
+      showToast('Комната удалена или больше недоступна.', 4500);
+      isOnline = false;
       clearActiveOnlineGame();
       return;
     }
+    if (data.status === 'playing' && data.guestUid && data.guest) {
+      ref.off('value');
+      startOnlineGame('w', data.guest, data);
+    } else if (data.status === 'finished') {
+      showToast('Партия завершена.', 3500);
+    }
+  }, error => {
+    console.error('Waiting room listener error:', error);
+    showToast('Потерян доступ к комнате: ' + error.message, 5500);
+  });
+}
+async function resumeLastOnlineGame() {
+  if (!firebaseReady || !auth || !auth.currentUser || isOnline || isResumingOnlineGame || pendingInviteCode) return;
+  isResumingOnlineGame = true;
+  try {
+    let saved;
+    try { saved = JSON.parse(localStorage.getItem('chessActiveOnlineGame') || 'null'); }
+    catch (e) { clearActiveOnlineGame(); return; }
+    if (!saved || !saved.code) return;
+    const code = normalizeRoomCode(saved.code);
+    const ref = db.ref('games/' + code);
+    const snap = await ref.get();
+    const data = snap.val();
+    const uid = auth.currentUser.uid;
+    if (!data || (data.hostUid !== uid && data.guestUid !== uid)) {
+      clearActiveOnlineGame();
+      return;
+    }
+    if (data.status === 'finished') {
+      clearActiveOnlineGame();
+      showToast('Сохранённая партия уже завершена.', 3500);
+      return;
+    }
     const color = data.hostUid === uid ? 'w' : 'b';
-    currentCode = saved.code; myColor = color; isOnline = true; onlineGameRef = ref;
-    if (data.status === 'playing') {
+    currentCode = code;
+    myColor = color;
+    isOnline = true;
+    onlineGameRef = ref;
+    if (data.status === 'waiting' && color === 'w') {
+      showRoomWaiting(ref, code);
+      showToast('Комната ожидания восстановлена.', 3000);
+    } else if (data.status === 'playing') {
       const opponent = color === 'w' ? (data.guest || 'Соперник') : (data.host || 'Хост');
       startOnlineGame(color, opponent, data);
-      showToast('Партия восстановлена', 3000);
-    } else if (data.status === 'waiting' && color === 'w') {
-      document.getElementById('wr-code').textContent = currentCode;
-      showScreen('waitroom');
-      onlineGameRef.on('value', roomSnap => {
-        const latest = roomSnap.val();
-        if (latest && latest.status === 'playing' && latest.guest) {
-          onlineGameRef.off('value');
-          startOnlineGame('w', latest.guest, latest);
-        }
-      });
-      showToast('Ожидание соперника восстановлено', 3000);
+      showToast('Партия восстановлена.', 3000);
     } else {
-      isOnline = false; onlineGameRef = null; clearActiveOnlineGame();
+      isOnline = false;
+      onlineGameRef = null;
+      clearActiveOnlineGame();
     }
   } catch (e) {
-    showToast('Не удалось восстановить партию: ' + e.message, 4000);
+    console.error('Resume online game failed:', e);
+    showToast('Не удалось восстановить партию: ' + (e.code || e.message), 5000);
   } finally {
     isResumingOnlineGame = false;
   }
 }
 async function createOnlineGame() {
-  if (!firebaseReady || !currentUser || !currentUser.uid) {
-    showToast('Для онлайн-игры войдите или выберите гостевой вход');
-    return;
-  }
-  const hostName = currentUser.displayName || 'Игрок';
-  const clientId = getOnlineClientId();
   try {
-    // Код содержит 96 случайных бит, поэтому конфликт практически исключён.
-    // set() не требует предварительного .read, в отличие от transaction() при создании комнаты.
+    const user = await ensureFirebaseUser();
+    if (joinInProgress) return;
+    const hostName = user.displayName || 'Гость';
+    const clientId = getOnlineClientId();
     const candidate = genCode();
     const ref = db.ref('games/' + candidate);
     await ref.set({
       host: hostName,
-      hostUid: currentUser.uid,
+      hostUid: user.uid,
       hostClientId: clientId,
       status: 'waiting',
       turn: 'w',
@@ -242,100 +336,139 @@ async function createOnlineGame() {
       ts: Date.now(),
       updatedAt: Date.now()
     });
-    currentCode = candidate;
-    onlineGameRef = ref;
-    myColor = 'w';
-    isOnline = true;
-    saveActiveOnlineGame(currentCode, 'w');
-    document.getElementById('wr-code').textContent = currentCode;
-    showScreen('waitroom');
-    onlineGameRef.on('value', snap => {
-      const data = snap.val();
-      if (data && data.status === 'playing' && data.guest) {
-        onlineGameRef.off('value');
-        startOnlineGame('w', data.guest || 'Гость', data);
-      } else if (data && data.status === 'finished') {
-        showToast('Партия завершена', 3500);
-      }
-    }, error => {
-      showToast('Нет доступа к комнате: ' + error.message, 4500);
-    });
+    const verify = await ref.get();
+    const created = verify.val();
+    if (!created || created.hostUid !== user.uid || created.status !== 'waiting') {
+      throw new Error('Firebase не подтвердил создание комнаты');
+    }
+    showRoomWaiting(ref, candidate);
   } catch (e) {
-    isOnline = false;
-    currentCode = null;
-    onlineGameRef = null;
-    showToast('Не удалось создать игру: ' + e.message, 5000);
-    console.error('Firebase create room error:', e);
+    console.error('Firebase create room failed:', e);
+    showToast('Не удалось создать комнату: ' + (e.code || e.message), 6000);
   }
 }
 async function joinGame(codeOverride) {
-  const code = (codeOverride || document.getElementById('join-input').value).trim().toUpperCase();
-  if (!code) { showToast('Введите код'); return false; }
-  if (!firebaseReady || !currentUser || !currentUser.uid) { showToast('Для онлайн-игры войдите или выберите гостевой вход'); return false; }
+  if (joinInProgress) return false;
+  const code = normalizeRoomCode(codeOverride || document.getElementById('join-input').value);
+  if (!code) { showToast('Введите код комнаты.', 3000); return false; }
+  if (!/^[A-Z0-9-]{4,40}$/.test(code)) {
+    showToast('Проверьте код: допустимы только латинские буквы, цифры и дефис.', 4500);
+    return false;
+  }
+  joinInProgress = true;
   try {
+    const user = await ensureFirebaseUser();
+    const uid = user.uid;
     const ref = db.ref('games/' + code);
-    // Сначала отдельно проверяем чтение комнаты: это отличает отсутствие комнаты
-    // от запрета Firebase Rules на чтение/подключение.
-    const roomCheck = await ref.get();
-    if (!roomCheck.exists()) {
-      showToast('Комната не найдена в базе. Проверьте код и Firebase project.', 4500);
+    let snap = await ref.get();
+    if (!snap.exists()) {
+      showToast('Комната не найдена. Проверьте код или попросите создать новую.', 5000);
       return false;
     }
-    const clientId = getOnlineClientId();
-    const playerName = currentUser ? currentUser.displayName : 'Гость';
-    let data = roomCheck.val();
-
-    if (data.status === 'playing' &&
-        data.hostUid !== currentUser.uid &&
-        data.guestUid !== currentUser.uid) {
-      showToast('Эта комната уже занята другой партией.', 5000);
+    let data = snap.val();
+    if (!data || !data.hostUid || !data.status) {
+      showToast('Комната повреждена или создана старой несовместимой версией.', 5000);
       return false;
+    }
+
+    // Автор комнаты, открывший собственную ссылку, возвращается в комнату ожидания.
+    if (data.hostUid === uid && data.status === 'waiting') {
+      showRoomWaiting(ref, code);
+      return true;
+    }
+
+    // Повторный вход того же гостя не занимает второе место.
+    if (data.guestUid === uid && data.status === 'playing') {
+      const opponent = data.host || 'Хост';
+      currentCode = code; myColor = 'b'; isOnline = true; onlineGameRef = ref;
+      saveActiveOnlineGame(code, 'b');
+      startOnlineGame('b', opponent, data);
+      return true;
     }
 
     if (data.status === 'waiting') {
-      if (data.guest || data.guestUid) {
-        showToast('К комнате уже подключается другой игрок. Создайте новую комнату.', 5000);
+      if (data.guestUid && data.guestUid !== uid) {
+        showToast('В этой комнате уже есть соперник. Попросите новую ссылку.', 5000);
         return false;
       }
-      await ref.update({
-        status: 'playing',
-        guest: playerName,
-        guestClientId: clientId,
-        guestUid: currentUser.uid,
-        moveNo: Number(data.moveNo) || 0,
-        moves: data.moves || {},
-        updatedAt: Date.now()
-      });
-      const joinedSnapshot = await ref.get();
-      data = joinedSnapshot.val();
-      if (!data || data.guestUid !== currentUser.uid) {
-        showToast('Firebase не подтвердил подключение гостя. Проверьте правила доступа.', 5500);
+      const guestName = (user.displayName || 'Гость').trim().slice(0, 24) || 'Гость';
+      try {
+        await ref.update({
+          status: 'playing',
+          guest: guestName,
+          guestUid: uid,
+          guestClientId: getOnlineClientId(),
+          updatedAt: Date.now()
+        });
+      } catch (writeError) {
+        // Если два гостя вошли одновременно, проверяем, не выиграл ли гонку этот же UID.
+        console.warn('Room claim update rejected:', writeError);
+        const afterRace = await ref.get();
+        const raced = afterRace.val();
+        if (!raced || raced.guestUid !== uid || raced.status !== 'playing') throw writeError;
+      }
+      snap = await ref.get();
+      data = snap.val();
+      if (!data || data.guestUid !== uid || data.status !== 'playing') {
+        showToast('Не удалось занять свободное место. Возможно, соперник подключился раньше.', 5500);
         return false;
       }
-    } else if (data.status !== 'playing' ||
-               (data.hostUid !== currentUser.uid && data.guestUid !== currentUser.uid)) {
-      showToast('Комната уже не ожидает игрока или занята.', 5000);
+    } else if (data.status === 'playing') {
+      if (data.hostUid !== uid && data.guestUid !== uid) {
+        showToast('Партия уже занята двумя игроками.', 5000);
+        return false;
+      }
+    } else {
+      showToast('Эта партия уже завершена или недоступна.', 4500);
       return false;
     }
-    const color = data.hostUid === currentUser.uid ? 'w' : 'b';
-    currentCode = code; myColor = color; isOnline = true; onlineGameRef = ref;
+
+    const color = data.hostUid === uid ? 'w' : 'b';
+    const opponentName = color === 'w' ? (data.guest || 'Соперник') : (data.host || 'Хост');
+    currentCode = code;
+    myColor = color;
+    isOnline = true;
+    onlineGameRef = ref;
     saveActiveOnlineGame(code, color);
-    startOnlineGame(color, color === 'w' ? (data.guest || 'Соперник') : (data.host || 'Хост'), data);
+    startOnlineGame(color, opponentName, data);
     return true;
-  } catch(e) { showToast('Ошибка подключения: ' + e.message, 4000); return false; }
-}
-async function tryJoinInvite() {
-  if (!pendingInviteCode || inviteJoinStarted || !firebaseReady || !currentUser || !currentUser.uid) return;
-  inviteJoinStarted = true;
-  document.getElementById('join-input').value = pendingInviteCode;
-  const joined = await joinGame(pendingInviteCode);
-  if (joined) {
-    pendingInviteCode = '';
-    showToast('Вы присоединились по приглашению', 3000);
-  } else {
-    inviteJoinStarted = false;
+  } catch (e) {
+    console.error('Firebase join room failed:', { code, error: e });
+    const errorCode = e && e.code ? e.code : '';
+    if (errorCode === 'PERMISSION_DENIED' || errorCode === 'database/permission-denied') {
+      showToast('Firebase запретил подключение (PERMISSION_DENIED). Проверьте опубликованные Rules в Realtime Database.', 7000);
+    } else if (errorCode === 'NETWORK_ERROR' || errorCode === 'database/connection') {
+      showToast('Нет связи с Firebase. Проверьте интернет и попробуйте ещё раз.', 5500);
+    } else {
+      showToast('Ошибка подключения: ' + (errorCode || e.message || 'неизвестная ошибка'), 6000);
+    }
+    return false;
+  } finally {
+    joinInProgress = false;
   }
 }
+async function tryJoinInvite() {
+  if (!pendingInviteCode || inviteJoinStarted || !firebaseReady || !auth || !auth.currentUser) return false;
+  inviteJoinStarted = true;
+  const inviteCode = pendingInviteCode;
+  const input = document.getElementById('join-input');
+  if (input) input.value = inviteCode;
+  showScreen('lobby');
+  const joined = await joinGame(inviteCode);
+  if (joined) {
+    pendingInviteCode = '';
+    const cleanUrl = new URL(window.location.href);
+    cleanUrl.searchParams.delete('room');
+    if (window.history && window.history.replaceState) window.history.replaceState({}, '', cleanUrl.toString());
+    showToast('Вы подключились по приглашению.', 3000);
+  } else {
+    showJoin();
+    showToast('Не удалось открыть приглашение. Код оставлен в поле ввода.', 5000);
+  }
+  inviteJoinStarted = false;
+  return joined;
+}
+
 function applyOnlineSnapshot(data, replaying) {
   if (!data) return;
   const moves = data.moves && typeof data.moves === 'object' ? data.moves : {};
@@ -381,24 +514,30 @@ function startOnlineGame(myCol, opponentName, initialData) {
   document.getElementById('pname-black').textContent = myCol === 'b' ? myName : opponentName;
   document.getElementById('code-area').style.display = 'block';
   document.getElementById('game-code-badge').textContent = currentCode;
-  mode = 'pvp'; showScreen('game'); initGame();
+  mode = 'pvp';
+  showScreen('game');
+  initGame();
   onlineConnected = false;
   lastAppliedOnlineSeq = 0;
-  // При новом открытии страницы проигрываем сохранённую историю с начальной позиции.
   applyOnlineSnapshot(initialData || {}, true);
-  onlineGameRef.off('value');
-  onlineGameRef.on('value', snap => {
-    const data = snap.val();
-    if (!data) {
-      showToast('Комната больше не найдена.', 4000);
-      return;
-    }
-    if (data.status === 'finished') {
-      showToast('Партия завершена', 3500);
-      return;
-    }
-    applyOnlineSnapshot(data, false);
-  });
+  if (onlineGameRef) {
+    onlineGameRef.off('value');
+    onlineGameRef.on('value', snap => {
+      const data = snap.val();
+      if (!data) {
+        showToast('Комната удалена или больше недоступна.', 4500);
+        return;
+      }
+      if (data.status === 'finished') {
+        showToast('Партия завершена.', 3500);
+        return;
+      }
+      applyOnlineSnapshot(data, false);
+    }, error => {
+      console.error('Online room listener error:', error);
+      showToast('Ошибка синхронизации: ' + error.message, 5000);
+    });
+  }
   if (onlineConnectionRef) onlineConnectionRef.off();
   onlineConnectionRef = db.ref('.info/connected');
   onlineConnectionRef.on('value', snap => {
@@ -406,11 +545,10 @@ function startOnlineGame(myCol, opponentName, initialData) {
     onlineConnected = connected;
     const status = document.getElementById('stext');
     if (!connected) {
+      if (status) status.textContent = 'Нет соединения — ожидаем переподключения…';
       showToast('Соединение потеряно. Партия сохранена, ждём переподключения…', 5000);
-      if (status) status.textContent = 'Нет соединения — ожидаем переподключения';
     } else {
       if (status && isOnline) status.textContent = turn === myColor ? 'Ваш ход. Выберите фигуру.' : 'Ход соперника. Ожидайте.';
-      showToast('Соединение с сервером восстановлено', 2500);
     }
   });
 }
@@ -452,17 +590,36 @@ async function cancelOnlineGame() {
   if (onlineConnectionRef) { onlineConnectionRef.off(); onlineConnectionRef = null; }
   isOnline = false; currentCode = null; clearActiveOnlineGame(); showScreen('lobby');
 }
-async function copyCode() {
+async function copyTextToClipboard(value) {
   try {
-    await navigator.clipboard.writeText(document.getElementById('wr-code').textContent);
-    showToast('Код скопирован');
-  } catch (e) { showToast('Не удалось скопировать код'); }
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch (e) { console.warn('Clipboard API failed:', e); }
+  try {
+    const field = document.createElement('textarea');
+    field.value = value;
+    field.setAttribute('readonly', '');
+    field.style.position = 'fixed';
+    field.style.opacity = '0';
+    document.body.appendChild(field);
+    field.select();
+    const copied = document.execCommand('copy');
+    field.remove();
+    return copied;
+  } catch (e) { return false; }
+}
+async function copyCode() {
+  const code = document.getElementById('wr-code').textContent;
+  if (await copyTextToClipboard(code)) showToast('Код скопирован.');
+  else showToast('Не удалось скопировать код. Выделите его и скопируйте вручную.', 5000);
 }
 async function copyInviteLink() {
-  try {
-    await navigator.clipboard.writeText(getInviteLink(currentCode));
-    showToast('Ссылка-приглашение скопирована');
-  } catch (e) { showToast('Не удалось скопировать ссылку'); }
+  if (!currentCode) { showToast('Сначала создайте комнату.', 3000); return; }
+  const link = getInviteLink(currentCode);
+  if (await copyTextToClipboard(link)) showToast('Ссылка-приглашение скопирована.');
+  else showToast('Не удалось скопировать ссылку: ' + link, 6500);
 }
 function showScreen(id) {
   document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
