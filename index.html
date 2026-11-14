@@ -36,7 +36,7 @@
         <div class="auth-error" id="reg-error"></div>
         <button class="btn btn-gold auth-submit" onclick="doRegister()">Создать аккаунт</button>
       </div>
-      <div class="firebase-note">🔥 Для включения БД — добавьте ваш Firebase config в <code>chess.js</code></div>
+      <div class="firebase-note">♟ Гостевой вход и онлайн-приглашения работают через Firebase. Отправьте другу код или ссылку на комнату.</div>
     </div>
   </div>
 
@@ -80,7 +80,7 @@
       <p class="wr-hint">Отправьте другу код или ссылку — по ссылке он сразу попадёт в эту комнату.<br>Ожидаем подключения...</p>
       <p class="pulse" id="wr-status">● Ожидание игрока...</p>
       <div class="wr-btns"><button class="btn btn-ghost" onclick="cancelOnlineGame()">← Отмена</button></div>
-      <p class="wr-note">* Второй игрок должен ввести этот код в лобби.</p>
+      <p class="wr-note">Ссылка откроет комнату автоматически. Если приглашение не сработает, введите код в лобби.</p>
     </div>
   </div>
 
@@ -169,6 +169,6 @@
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
-<script src="chess.js?v=20"></script>
+<script src="chess.js?v=21"></script>
 </body>
 </html>
