@@ -3,13 +3,25 @@
     "games": {
       "$room": {
         ".read": "auth != null && (!data.exists() || data.child('status').val() === 'waiting' || data.child('hostUid').val() === auth.uid || data.child('guestUid').val() === auth.uid)",
-        ".write": "auth != null && ((!data.exists() && newData.child('hostUid').val() === auth.uid) || data.child('hostUid').val() === auth.uid || data.child('guestUid').val() === auth.uid || (data.child('status').val() === 'waiting' && !data.child('guestUid').exists() && newData.child('guestUid').val() === auth.uid))",
-        ".validate": "newData.hasChildren(['host', 'hostUid', 'status', 'turn', 'moveNo', 'moves'])",
+        ".write": "auth != null && ((!data.exists() && newData.child('hostUid').val() === auth.uid && newData.child('status').val() === 'waiting') || data.child('hostUid').val() === auth.uid || data.child('guestUid').val() === auth.uid || (data.child('status').val() === 'waiting' && !data.child('guestUid').exists() && newData.child('guestUid').val() === auth.uid && newData.child('status').val() === 'playing'))",
+        ".validate": "newData.hasChildren(['host','hostUid','status','turn','moveNo'])",
+        "host": {
+          ".validate": "newData.isString()"
+        },
         "hostUid": {
           ".validate": "newData.val() === data.val() || (!data.exists() && newData.val() === auth.uid)"
         },
+        "hostClientId": {
+          ".validate": "newData.isString()"
+        },
+        "guest": {
+          ".validate": "newData.isString()"
+        },
         "guestUid": {
-          ".validate": "newData.val() === data.val() || (!data.exists() && newData.val() === auth.uid && root.child('games').child($room).child('status').val() === 'waiting' && !root.child('games').child($room).child('guestUid').exists())"
+          ".validate": "newData.val() === data.val() || (!data.exists() && auth != null && newData.val() === auth.uid && root.child('games').child($room).child('status').val() === 'waiting' && !root.child('games').child($room).child('guestUid').exists())"
+        },
+        "guestClientId": {
+          ".validate": "newData.isString()"
         },
         "status": {
           ".validate": "(!data.exists() && newData.val() === 'waiting') || data.val() === newData.val() || (data.val() === 'waiting' && newData.val() === 'playing') || (data.val() === 'playing' && newData.val() === 'finished')"
@@ -22,8 +34,17 @@
         },
         "moves": {
           "$seq": {
-            ".validate": "newData.hasChildren(['fr', 'fc', 'tr', 'tc', 'by', 'seq', 'ts']) && (newData.child('by').val() === 'w' || newData.child('by').val() === 'b')"
+            ".validate": "newData.hasChildren(['fr','fc','tr','tc','by','seq','ts']) && (newData.child('fr').isNumber() && newData.child('fr').val() >= 0 && newData.child('fr').val() <= 7) && (newData.child('fc').isNumber() && newData.child('fc').val() >= 0 && newData.child('fc').val() <= 7) && (newData.child('tr').isNumber() && newData.child('tr').val() >= 0 && newData.child('tr').val() <= 7) && (newData.child('tc').isNumber() && newData.child('tc').val() >= 0 && newData.child('tc').val() <= 7) && (newData.child('by').val() === 'w' || newData.child('by').val() === 'b') && newData.child('seq').isNumber() && newData.child('ts').isNumber()"
           }
+        },
+        "lastMove": {
+          ".validate": "newData.hasChildren(['fr','fc','tr','tc','by','seq','ts']) && (newData.child('by').val() === 'w' || newData.child('by').val() === 'b') && newData.child('seq').isNumber() && newData.child('ts').isNumber()"
+        },
+        "ts": {
+          ".validate": "newData.isNumber()"
+        },
+        "updatedAt": {
+          ".validate": "newData.isNumber()"
         }
       }
     },
